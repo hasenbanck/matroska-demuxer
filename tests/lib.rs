@@ -988,3 +988,90 @@ pub fn parse_test8_mkv() {
     mkv.seek(1_000_000).unwrap();
     assert!(!mkv.next_frame(&mut frame).unwrap());
 }
+
+fn ebml_el(id: &[u8], body: &[u8]) -> Vec<u8> {
+    assert!(body.len() < 127);
+    let mut out = Vec::with_capacity(id.len() + 1 + body.len());
+    out.extend_from_slice(id);
+    out.push(0x80 | (body.len() as u8));
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+pub fn block_group_populates_is_keyframe_and_preserves_after_seek() {
+    let ebml_hdr = ebml_el(
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        &[
+            ebml_el(&[0x42, 0x82], b"matroska"),
+            ebml_el(&[0x42, 0x87], &[4]),
+            ebml_el(&[0x42, 0x85], &[2]),
+        ]
+        .concat(),
+    );
+    let info = ebml_el(
+        &[0x15, 0x49, 0xA9, 0x66],
+        &[
+            ebml_el(&[0x2A, 0xD7, 0xB1], &[0x0F, 0x42, 0x40]),
+            ebml_el(&[0x4D, 0x80], b"t"),
+            ebml_el(&[0x57, 0x41], b"t"),
+        ]
+        .concat(),
+    );
+    let track_entry = ebml_el(
+        &[0xAE],
+        &[
+            ebml_el(&[0xD7], &[1]),
+            ebml_el(&[0x73, 0xC5], &[1]),
+            ebml_el(&[0x83], &[1]),
+            ebml_el(&[0x86], b"V_VP9"),
+        ]
+        .concat(),
+    );
+    let tracks = ebml_el(&[0x16, 0x54, 0xAE, 0x6B], &track_entry);
+
+    // BlockGroup #1: BlockDuration (33) before Block, no ReferenceBlock -> keyframe
+    let bg_key = ebml_el(
+        &[0xA0],
+        &[
+            ebml_el(&[0x9B], &[33]),
+            ebml_el(&[0xA1], &[0x81, 0x00, 0x00, 0x00, 0xAA]),
+        ]
+        .concat(),
+    );
+    // BlockGroup #2: Block + ReferenceBlock (-33 = 0xDF) -> interframe
+    let bg_inter = ebml_el(
+        &[0xA0],
+        &[
+            ebml_el(&[0xA1], &[0x81, 0x00, 0x21, 0x00, 0xBB]),
+            ebml_el(&[0xFB], &[0xDF]),
+        ]
+        .concat(),
+    );
+    let cluster = ebml_el(
+        &[0x1F, 0x43, 0xB6, 0x75],
+        &[ebml_el(&[0xE7], &[0]), bg_key, bg_inter].concat(),
+    );
+    let seg_body = [info, tracks, cluster].concat();
+    let mut stream = ebml_hdr;
+    stream.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]); // unknown-size Segment
+    stream.extend_from_slice(&seg_body);
+
+    let mut mkv = MatroskaFile::open(Cursor::new(stream)).unwrap();
+    let mut frame = Frame::default();
+
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 0);
+    assert_eq!(frame.is_keyframe, Some(true));
+    assert_eq!(frame.duration, Some(33));
+
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 33);
+    assert_eq!(frame.is_keyframe, Some(false));
+
+    // Verify seek() rewinds to the enclosing BlockGroup so ReferenceBlock is still read
+    mkv.seek(33).unwrap();
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 33);
+    assert_eq!(frame.is_keyframe, Some(false));
+}
