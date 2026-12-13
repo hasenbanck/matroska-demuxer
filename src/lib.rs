@@ -1937,14 +1937,18 @@ fn search_seek_head<R: Read + Seek>(
     r: &mut R,
     segment_data_offset: u64,
 ) -> Result<Option<(u64, u64)>> {
+    r.seek(SeekFrom::Start(segment_data_offset))?;
     loop {
-        let (element_id, size) = parse_element_header(r, Some(segment_data_offset))?;
+        let (element_id, size) = parse_element_header(r, None)?;
         match element_id {
             ElementId::SeekHead => {
                 let current_pos = r.stream_position()?;
                 return Ok(Some((current_pos, size)));
             }
-            ElementId::Crc32 => continue,
+            ElementId::Crc32 => {
+                let current_pos = r.stream_position()?;
+                r.seek(SeekFrom::Start(current_pos.saturating_add(size)))?;
+            }
             _ => return Ok(None),
         }
     }

@@ -8,7 +8,7 @@ use matroska_demuxer::{
 #[test]
 fn reject_oversized_string_element() {
     let data: Vec<u8> = vec![
-        0x1a, 0x45, 0xdf, 0xa3, 0x8a, 0x42, 0x82, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+        0x1A, 0x45, 0xDF, 0xA3, 0x8A, 0x42, 0x82, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
     ];
     let result = MatroskaFile::open(Cursor::new(data));
     assert!(result.is_err());
@@ -16,7 +16,7 @@ fn reject_oversized_string_element() {
 
 #[test]
 fn unknown_size_master_element_at_end_of_stream() {
-    let data: Vec<u8> = vec![0x1a, 0x45, 0xdf, 0xa3, 0xff];
+    let data: Vec<u8> = vec![0x1A, 0x45, 0xDF, 0xA3, 0xFF];
     let result = MatroskaFile::open(Cursor::new(data));
     assert!(matches!(
         result,
@@ -27,11 +27,61 @@ fn unknown_size_master_element_at_end_of_stream() {
 #[test]
 fn unknown_size_master_element_collects_children() {
     let data: Vec<u8> = vec![
-        0x1a, 0x45, 0xdf, 0xa3, 0xff, 0x42, 0x82, 0x88, 0x6d, 0x61, 0x74, 0x72, 0x6f, 0x73, 0x6b,
+        0x1A, 0x45, 0xDF, 0xA3, 0xFF, 0x42, 0x82, 0x88, 0x6D, 0x61, 0x74, 0x72, 0x6F, 0x73, 0x6B,
         0x61, 0x42, 0x87, 0x81, 0x04, 0x42, 0x85, 0x81, 0x02,
     ];
     let result = MatroskaFile::open(Cursor::new(data));
     assert!(matches!(result, Err(DemuxError::IoError(_))));
+}
+
+/// The data of the Segment in `simple.mkv` starts at this offset with a SeekHead.
+const SIMPLE_SEGMENT_DATA_OFFSET: usize = 0x34;
+
+/// The Void element after the SeekHead in `simple.mkv` starts at this offset.
+const SIMPLE_VOID_OFFSET: usize = 0x84;
+
+#[test]
+fn crc32_before_seek_head() {
+    let mut data = std::fs::read("tests/data/simple.mkv").unwrap();
+    assert_eq!(
+        &data[SIMPLE_SEGMENT_DATA_OFFSET..SIMPLE_SEGMENT_DATA_OFFSET + 4],
+        &[0x11, 0x4D, 0x9B, 0x74]
+    );
+    assert_eq!(
+        &data[SIMPLE_VOID_OFFSET..SIMPLE_VOID_OFFSET + 3],
+        &[0xEC, 0x4F, 0xB0]
+    );
+
+    // A CRC-32 element of 6 bytes goes in front of the SeekHead. The Void element
+    // gives up 6 bytes of its data. All other elements keep their offsets.
+    let seek_head = data[SIMPLE_SEGMENT_DATA_OFFSET..SIMPLE_VOID_OFFSET].to_vec();
+    let crc32 = [0xBF, 0x84, 0x00, 0x00, 0x00, 0x00];
+    let void_header = [0xEC, 0x4F, 0xAA];
+    let mut patched = Vec::with_capacity(SIMPLE_VOID_OFFSET + 9 - SIMPLE_SEGMENT_DATA_OFFSET);
+    patched.extend_from_slice(&crc32);
+    patched.extend_from_slice(&seek_head);
+    patched.extend_from_slice(&void_header);
+    data.splice(SIMPLE_SEGMENT_DATA_OFFSET..SIMPLE_VOID_OFFSET + 9, patched);
+
+    let mut mkv = MatroskaFile::open(Cursor::new(data)).unwrap();
+    assert_eq!(mkv.tracks().len(), 2);
+
+    let mut frame = Frame::default();
+    let mut count = 0;
+    while mkv.next_frame(&mut frame).unwrap() {
+        count += 1;
+    }
+    assert_eq!(count, 74);
+}
+
+#[test]
+fn corrupt_seek_head_id_read_as_crc32() {
+    let mut data = std::fs::read("tests/data/simple.mkv").unwrap();
+    assert_eq!(data[SIMPLE_SEGMENT_DATA_OFFSET], 0x11);
+    data[SIMPLE_SEGMENT_DATA_OFFSET] = 0xBF;
+
+    // The result depends on the bytes that follow. Opening the file must terminate.
+    let _ = MatroskaFile::open(Cursor::new(data));
 }
 
 #[test]
