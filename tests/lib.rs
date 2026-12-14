@@ -84,6 +84,138 @@ fn corrupt_seek_head_id_read_as_crc32() {
     let _ = MatroskaFile::open(Cursor::new(data));
 }
 
+fn ebml_element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() < 127);
+    let mut out = Vec::with_capacity(id.len() + 1 + payload.len());
+    out.extend_from_slice(id);
+    out.push(0x80 | (payload.len() as u8));
+    out.extend_from_slice(payload);
+    out
+}
+
+fn ebml_uint(id: &[u8], value: u64) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    let start = bytes
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(bytes.len() - 1);
+    ebml_element(id, &bytes[start..])
+}
+
+fn simple_block(track: u8, rel_ts: i16, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    body.push(0x80 | track);
+    body.extend_from_slice(&rel_ts.to_be_bytes());
+    body.push(0x80); // keyframe flag
+    body.extend_from_slice(payload);
+    ebml_element(&[0xA3], &body)
+}
+
+#[test]
+fn seek_with_cue_relative_position_in_later_cluster() {
+    // EBML header: DocType = "matroska", DocTypeVersion = 4, DocTypeReadVersion = 2.
+    let mut ebml_body = Vec::new();
+    ebml_body.extend_from_slice(&ebml_element(&[0x42, 0x82], b"matroska"));
+    ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0x87], 4));
+    ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0x85], 2));
+    let ebml_header = ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
+
+    // Info: TimestampScale = 1_000_000 (1 ms), MuxingApp, WritingApp.
+    let mut info_body = Vec::new();
+    info_body.extend_from_slice(&ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000));
+    info_body.extend_from_slice(&ebml_element(&[0x4D, 0x80], b"test"));
+    info_body.extend_from_slice(&ebml_element(&[0x57, 0x41], b"test"));
+    let info = ebml_element(&[0x15, 0x49, 0xA9, 0x66], &info_body);
+
+    // Tracks: single video track #1.
+    let mut track_entry_body = Vec::new();
+    track_entry_body.extend_from_slice(&ebml_uint(&[0xD7], 1)); // TrackNumber
+    track_entry_body.extend_from_slice(&ebml_uint(&[0x73, 0xC5], 1)); // TrackUID
+    track_entry_body.extend_from_slice(&ebml_uint(&[0x83], 1)); // TrackType = video
+    track_entry_body.extend_from_slice(&ebml_element(&[0x86], b"V_TEST")); // CodecID
+    let track_entry = ebml_element(&[0xAE], &track_entry_body);
+    let tracks = ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &track_entry);
+
+    // Cluster 1 at timestamp 0 with two blocks.
+    let c1_ts = ebml_uint(&[0xE7], 0);
+    let c1_b0 = simple_block(1, 0, b"c1f0");
+    let c1_b1 = simple_block(1, 100, b"c1f1");
+    let c1_b0_rel = c1_ts.len() as u64;
+    let mut c1_body = Vec::new();
+    c1_body.extend_from_slice(&c1_ts);
+    c1_body.extend_from_slice(&c1_b0);
+    c1_body.extend_from_slice(&c1_b1);
+    let cluster1 = ebml_element(&[0x1F, 0x43, 0xB6, 0x75], &c1_body);
+
+    // Cluster 2 at timestamp 1000 with two blocks.
+    let c2_ts = ebml_uint(&[0xE7], 1000);
+    let c2_b0 = simple_block(1, 0, b"c2f0");
+    let c2_b1 = simple_block(1, 500, b"c2f1");
+    let c2_b0_rel = c2_ts.len() as u64;
+    let c2_b1_rel = (c2_ts.len() + c2_b0.len()) as u64;
+    let mut c2_body = Vec::new();
+    c2_body.extend_from_slice(&c2_ts);
+    c2_body.extend_from_slice(&c2_b0);
+    c2_body.extend_from_slice(&c2_b1);
+    let cluster2 = ebml_element(&[0x1F, 0x43, 0xB6, 0x75], &c2_body);
+
+    // Segment layout (all offsets relative to Segment data start):
+    // [Info][Tracks][Cluster1][Cluster2][Cues]
+    let cluster1_pos = (info.len() + tracks.len()) as u64;
+    let cluster2_pos = cluster1_pos + cluster1.len() as u64;
+
+    let cue_point = |time: u64, cluster_pos: u64, rel_pos: u64| {
+        let mut tp = Vec::new();
+        tp.extend_from_slice(&ebml_uint(&[0xF7], 1)); // CueTrack
+        tp.extend_from_slice(&ebml_uint(&[0xF1], cluster_pos)); // CueClusterPosition
+        tp.extend_from_slice(&ebml_uint(&[0xF0], rel_pos)); // CueRelativePosition
+        let mut cp = Vec::new();
+        cp.extend_from_slice(&ebml_uint(&[0xB3], time)); // CueTime
+        cp.extend_from_slice(&ebml_element(&[0xB7], &tp)); // CueTrackPositions
+        ebml_element(&[0xBB], &cp)
+    };
+
+    let mut cues_body = Vec::new();
+    cues_body.extend_from_slice(&cue_point(0, cluster1_pos, c1_b0_rel));
+    cues_body.extend_from_slice(&cue_point(1000, cluster2_pos, c2_b0_rel));
+    cues_body.extend_from_slice(&cue_point(1500, cluster2_pos, c2_b1_rel));
+    let cues = ebml_element(&[0x1C, 0x53, 0xBB, 0x6B], &cues_body);
+
+    let mut segment_body = Vec::new();
+    segment_body.extend_from_slice(&info);
+    segment_body.extend_from_slice(&tracks);
+    segment_body.extend_from_slice(&cluster1);
+    segment_body.extend_from_slice(&cluster2);
+    segment_body.extend_from_slice(&cues);
+
+    // Use a 2-byte VINT size for Segment so it easily holds segment_body.
+    let seg_len = segment_body.len();
+    assert!(seg_len < 0x3FFF);
+    let mut data = ebml_header;
+    data.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]); // Segment ID
+    data.push(0x40 | ((seg_len >> 8) as u8));
+    data.push((seg_len & 0xFF) as u8);
+    data.extend_from_slice(&segment_body);
+
+    let mut mkv = MatroskaFile::open(Cursor::new(data)).unwrap();
+    let mut frame = Frame::default();
+
+    mkv.seek(1000).unwrap();
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 1000);
+    assert_eq!(frame.data, b"c2f0");
+
+    mkv.seek(1500).unwrap();
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 1500);
+    assert_eq!(frame.data, b"c2f1");
+
+    mkv.seek(0).unwrap();
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 0);
+    assert_eq!(frame.data, b"c1f0");
+}
+
 #[test]
 pub fn parse_simple_mkv() {
     let file = File::open("tests/data/simple.mkv").unwrap();
