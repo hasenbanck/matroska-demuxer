@@ -85,6 +85,7 @@ pub struct Frame {
     /// The duration associated with the frame.
     ///
     /// Used when there is a break in a track like for subtitle tracks.
+    /// Always `None` for frames belonging to a laced block.
     pub duration: Option<u64>,
 }
 
@@ -1568,6 +1569,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
         // Search for the next block and read it.
         let mut block_end = None;
         let mut in_block_group = false;
+        let mut found_block = false;
         let mut has_reference_block = false;
         let mut bg_duration: Option<u64> = None;
         loop {
@@ -1579,8 +1581,14 @@ impl<R: Read + Seek> MatroskaFile<R> {
                     }
                     ElementId::BlockGroup => {
                         let block_size = self.enter_data_location(&element_data)?;
-                        block_end = Some(self.file.stream_position()? + block_size);
+                        let block_start = self.file.stream_position()?;
+                        block_end = Some(
+                            block_start
+                                .checked_add(block_size)
+                                .ok_or(DemuxError::InvalidBlockSize)?,
+                        );
                         in_block_group = true;
+                        found_block = false;
                         has_reference_block = false;
                         bg_duration = None;
                     }
@@ -1613,18 +1621,26 @@ impl<R: Read + Seek> MatroskaFile<R> {
                                 element_id == ElementId::SimpleBlock,
                             )?;
                             self.try_pop_frame(frame)?;
+                            found_block = true;
 
                             // If a laced Block inside a BlockGroup has trailing sibling elements
                             // (e.g. ReferenceBlock or BlockDuration), inspect them now while
                             // preserving the stream cursor for the remaining laced frames.
-                            let block_payload_end = header_start + block_size;
+                            let block_payload_end = header_start
+                                .checked_add(block_size)
+                                .ok_or(DemuxError::InvalidBlockSize)?;
                             if in_block_group && !self.queued_frames.is_empty() {
                                 if let Some(bg_end) = block_end {
                                     if block_payload_end < bg_end {
                                         let saved_pos = self.file.stream_position()?;
                                         self.file.seek(SeekFrom::Start(block_payload_end))?;
                                         while self.file.stream_position()? < bg_end {
-                                            let (sib_id, sib_data) = next_element(&mut self.file)?;
+                                            let (sib_id, sib_data) =
+                                                match next_element(&mut self.file) {
+                                                    Ok(element) => element,
+                                                    Err(DemuxError::IoError(_)) => break,
+                                                    Err(err) => return Err(err),
+                                                };
                                             match sib_id {
                                                 ElementId::ReferenceBlock => {
                                                     has_reference_block = true;
@@ -1647,7 +1663,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
                                         }
                                         self.file.seek(SeekFrom::Start(saved_pos))?;
                                     }
-                                    self.post_laced_seek = Some(bg_end);
+                                    self.post_laced_seek = Some(bg_end.max(block_payload_end));
                                 }
                             }
 
@@ -1685,6 +1701,11 @@ impl<R: Read + Seek> MatroskaFile<R> {
             } else {
                 false
             };
+            if block_ended && !found_block {
+                block_end = None;
+                in_block_group = false;
+                continue;
+            }
             if block_ended || !self.queued_frames.is_empty() {
                 if in_block_group {
                     let keyframe = Some(!has_reference_block);
@@ -1693,7 +1714,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
                         qf.is_keyframe = keyframe;
                     }
                 }
-                if bg_duration.is_some() {
+                if self.queued_frames.is_empty() && bg_duration.is_some() {
                     frame.duration = bg_duration;
                 }
                 return Ok(true);
@@ -1866,7 +1887,11 @@ impl<R: Read + Seek> MatroskaFile<R> {
                     }
                     ElementId::BlockGroup => {
                         let bg_size = self.enter_data_location(&element_data)?;
-                        let bg_end = self.file.stream_position()? + bg_size;
+                        let bg_end = self
+                            .file
+                            .stream_position()?
+                            .checked_add(bg_size)
+                            .ok_or(DemuxError::InvalidBlockSize)?;
                         current_block_group = Some((position, bg_end));
                     }
                     // Update the current cluster timestamp.
