@@ -816,8 +816,7 @@ fn ebml_el(id: &[u8], body: &[u8]) -> Vec<u8> {
     out
 }
 
-#[test]
-pub fn block_group_populates_is_keyframe_and_preserves_after_seek() {
+fn block_group_file(cluster_children: &[Vec<u8>]) -> Vec<u8> {
     let ebml_hdr = ebml_el(
         &[0x1A, 0x45, 0xDF, 0xA3],
         &[
@@ -848,6 +847,36 @@ pub fn block_group_populates_is_keyframe_and_preserves_after_seek() {
     );
     let tracks = ebml_el(&[0x16, 0x54, 0xAE, 0x6B], &track_entry);
 
+    let mut cluster_body = ebml_el(&[0xE7], &[0]);
+    cluster_body.extend(cluster_children.concat());
+    let cluster = ebml_el(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+
+    let mut stream = ebml_hdr;
+    stream.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]); // unknown-size Segment
+    stream.extend([info, tracks, cluster].concat());
+    stream
+}
+
+/// A Xiph laced block that holds two frames of one byte each.
+fn laced_block(timestamp: u8, first: u8, second: u8) -> Vec<u8> {
+    ebml_el(
+        &[0xA1],
+        &[0x81, 0x00, timestamp, 0x02, 0x01, 0x01, first, second],
+    )
+}
+
+fn read_frames(stream: Vec<u8>) -> Vec<(u64, Option<bool>, Vec<u8>)> {
+    let mut mkv = MatroskaFile::open(Cursor::new(stream)).unwrap();
+    let mut frame = Frame::default();
+    let mut frames = Vec::new();
+    while mkv.next_frame(&mut frame).unwrap() {
+        frames.push((frame.timestamp, frame.is_keyframe, frame.data.clone()));
+    }
+    frames
+}
+
+#[test]
+pub fn block_group_populates_is_keyframe_and_preserves_after_seek() {
     // BlockGroup #1: BlockDuration (33) before Block, no ReferenceBlock -> keyframe
     let bg_key = ebml_el(
         &[0xA0],
@@ -866,14 +895,7 @@ pub fn block_group_populates_is_keyframe_and_preserves_after_seek() {
         ]
         .concat(),
     );
-    let cluster = ebml_el(
-        &[0x1F, 0x43, 0xB6, 0x75],
-        &[ebml_el(&[0xE7], &[0]), bg_key, bg_inter].concat(),
-    );
-    let seg_body = [info, tracks, cluster].concat();
-    let mut stream = ebml_hdr;
-    stream.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]); // unknown-size Segment
-    stream.extend_from_slice(&seg_body);
+    let stream = block_group_file(&[bg_key, bg_inter]);
 
     let mut mkv = MatroskaFile::open(Cursor::new(stream)).unwrap();
     let mut frame = Frame::default();
@@ -892,4 +914,96 @@ pub fn block_group_populates_is_keyframe_and_preserves_after_seek() {
     assert!(mkv.next_frame(&mut frame).unwrap());
     assert_eq!(frame.timestamp, 33);
     assert_eq!(frame.is_keyframe, Some(false));
+}
+
+#[test]
+pub fn laced_block_group_reads_trailing_siblings() {
+    let inter = ebml_el(
+        &[0xA0],
+        &[
+            laced_block(0, 0xA1, 0xA2),
+            ebml_el(&[0xFB], &[0xDF]),
+            ebml_el(&[0x9B], &[40]),
+        ]
+        .concat(),
+    );
+    let key = ebml_el(
+        &[0xA0],
+        &[ebml_el(&[0x9B], &[20]), laced_block(40, 0xB1, 0xB2)].concat(),
+    );
+    let simple = ebml_el(&[0xA3], &[0x81, 0x00, 80, 0x80, 0xCC]);
+
+    assert_eq!(
+        read_frames(block_group_file(&[inter, key, simple])),
+        vec![
+            (0, Some(false), vec![0xA1]),
+            (0, Some(false), vec![0xA2]),
+            (40, Some(true), vec![0xB1]),
+            (40, Some(true), vec![0xB2]),
+            (80, Some(true), vec![0xCC]),
+        ]
+    );
+}
+
+#[test]
+pub fn unknown_size_block_group_elements_return_an_error() {
+    // A laced block of unknown size inside a block group.
+    let mut block = vec![0xA1, 0xFF, 0x81, 0x00, 0x00, 0x02, 0x01, 0x01, 0xA1, 0xA2];
+    block.extend_from_slice(&[0; 8]);
+    let stream = block_group_file(&[ebml_el(&[0xA0], &block)]);
+    let mut mkv = MatroskaFile::open(Cursor::new(stream)).unwrap();
+    let mut frame = Frame::default();
+    assert!(mkv.next_frame(&mut frame).is_err());
+
+    // A block group of unknown size.
+    let mut group = vec![0xA0, 0xFF];
+    group.extend(ebml_el(&[0xA1], &[0x81, 0x00, 0x00, 0x00, 0xDD]));
+    let stream = block_group_file(&[group]);
+
+    let mut mkv = MatroskaFile::open(Cursor::new(stream.clone())).unwrap();
+    assert!(mkv.next_frame(&mut frame).is_err());
+
+    let mut mkv = MatroskaFile::open(Cursor::new(stream)).unwrap();
+    assert!(mkv.seek(0).is_err());
+}
+
+#[test]
+pub fn laced_block_group_truncated_in_trailing_siblings() {
+    let group = ebml_el(
+        &[0xA0],
+        &[
+            laced_block(0, 0xA1, 0xA2),
+            ebml_el(&[0xFB], &[0xDF]),
+            ebml_el(&[0x9B], &[40]),
+        ]
+        .concat(),
+    );
+    let stream = block_group_file(&[group]);
+
+    for cut in 1..6 {
+        let frames = read_frames(stream[..stream.len() - cut].to_vec());
+        let data: Vec<_> = frames.into_iter().map(|frame| frame.2).collect();
+        assert_eq!(data, vec![vec![0xA1], vec![0xA2]], "cut={cut}");
+    }
+}
+
+#[test]
+pub fn laced_block_overruns_block_group() {
+    // The group declares 4 bytes, the laced block inside is 10 bytes long.
+    let mut group = vec![0xA0, 0x84];
+    group.extend(laced_block(0, 0xA1, 0xA2));
+    let simple = ebml_el(&[0xA3], &[0x81, 0x00, 80, 0x80, 0xCC]);
+
+    let frames = read_frames(block_group_file(&[group, simple]));
+    let data: Vec<_> = frames.into_iter().map(|frame| frame.2).collect();
+    assert_eq!(data, vec![vec![0xA1], vec![0xA2], vec![0xCC]]);
+}
+
+#[test]
+pub fn block_group_without_block_yields_no_frame() {
+    let group = ebml_el(&[0xA0], &ebml_el(&[0xA1], &[0x81, 0x00, 0x00, 0x00, 0xDD]));
+    let empty = ebml_el(&[0xA0], &ebml_el(&[0xFB], &[0xDF]));
+
+    let frames = read_frames(block_group_file(&[group, empty]));
+    assert_eq!(frames, vec![(0, Some(true), vec![0xDD])]);
 }
