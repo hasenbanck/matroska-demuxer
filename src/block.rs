@@ -1,9 +1,8 @@
 //! Parses blocks inside a Matroska file.
 use std::{
     collections::VecDeque,
-    convert::{TryFrom, TryInto},
+    convert::TryFrom,
     io::{Read, Seek},
-    ops::Add,
 };
 
 use crate::{
@@ -247,16 +246,8 @@ pub(crate) fn parse_laced_frames<R: Read + Seek>(
 }
 
 fn parse_timestamp<R: Read + Seek>(r: &mut R, cluster_timestamp: u64) -> Result<u64> {
-    let timestamp = parse_i16(r)?;
-
-    let abs: u64 = timestamp.abs().try_into()?;
-    let timestamp = if timestamp.is_positive() {
-        cluster_timestamp.add(abs)
-    } else {
-        cluster_timestamp.saturating_sub(abs)
-    };
-
-    Ok(timestamp)
+    let offset = i64::from(parse_i16(r)?);
+    Ok(cluster_timestamp.saturating_add_signed(offset))
 }
 
 fn parse_xiph_frame_size<R: Read + Seek>(r: &mut R) -> Result<u64> {
@@ -292,6 +283,21 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn relative_timestamp_at_signed_boundaries() -> Result<()> {
+        for (cluster, delta, expected) in [
+            (40_000, i16::MIN, 7_232),
+            (1, i16::MIN, 0),
+            (1, 0, 1),
+            (1, i16::MAX, 32_768),
+            (u64::MAX - 1, i16::MAX, u64::MAX),
+        ] {
+            let mut cursor = Cursor::new(delta.to_be_bytes());
+            assert_eq!(parse_timestamp(&mut cursor, cluster)?, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn reject_block_smaller_than_header() {
