@@ -1458,6 +1458,15 @@ pub struct MatroskaFile<R: Read + Seek> {
     queued_frames: VecDeque<LacedFrame>,
     /// End offset of an enclosing `BlockGroup` to seek to once laced `queued_frames` drain.
     post_laced_seek: Option<u64>,
+    /// Frames larger than this are refused before their data is read.
+    max_frame_size: Option<u64>,
+}
+
+/// Whether a frame's data is read or skipped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameData {
+    Read,
+    Skip,
 }
 
 impl<R: Read + Seek> MatroskaFile<R> {
@@ -1529,6 +1538,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
             cluster_timestamp: 0,
             queued_frames: VecDeque::with_capacity(8),
             post_laced_seek: None,
+            max_frame_size: None,
         })
     }
 
@@ -1558,13 +1568,47 @@ impl<R: Read + Seek> MatroskaFile<R> {
         self.tags.as_deref()
     }
 
+    /// Sets the largest frame, in bytes, that [`MatroskaFile::next_frame`]
+    /// reads. `None` (the default) means no limit besides the size of the stream.
+    ///
+    /// A larger frame is refused with [`DemuxError::FrameTooLarge`] before any
+    /// memory is allocated for it. Its data is skipped, so the next call
+    /// continues with the following frame; the other fields of the `Frame`
+    /// (track, timestamp, flags) describe the refused frame and its `data` is
+    /// empty. Use this when demuxing untrusted files, where a block can declare
+    /// a size of several gigabytes.
+    pub fn set_max_frame_size(&mut self, max: Option<u64>) {
+        self.max_frame_size = max;
+    }
+
+    /// The limit set with [`MatroskaFile::set_max_frame_size`].
+    pub fn max_frame_size(&self) -> Option<u64> {
+        self.max_frame_size
+    }
+
     /// Reads the next frame data into the given `Frame`.
     ///
     /// Returns `false` if the end of the file is reached.
     pub fn next_frame(&mut self, frame: &mut Frame) -> Result<bool> {
-        if self.try_pop_frame(frame)? {
-            return Ok(true);
+        Ok(self.next_frame_with(frame, FrameData::Read)?.is_some())
+    }
+
+    /// Reads the next frame like [`MatroskaFile::next_frame`], but skips its
+    /// data instead of reading it: `frame.data` is left empty and the size of
+    /// the frame's data is returned. This makes indexing a file (timestamps,
+    /// keyframes, sizes) cheap, and no memory is allocated for the frame's data.
+    /// The limit of [`MatroskaFile::set_max_frame_size`] does not apply here.
+    ///
+    /// Returns `None` if the end of the file is reached.
+    pub fn next_frame_header(&mut self, frame: &mut Frame) -> Result<Option<u64>> {
+        self.next_frame_with(frame, FrameData::Skip)
+    }
+
+    fn next_frame_with(&mut self, frame: &mut Frame, data: FrameData) -> Result<Option<u64>> {
+        if let Some(size) = self.try_pop_frame(frame, data)? {
+            return Ok(Some(size));
         };
+        let mut popped = None;
 
         // Search for the next block and read it.
         let mut block_end = None;
@@ -1620,7 +1664,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
                                 header_start,
                                 element_id == ElementId::SimpleBlock,
                             )?;
-                            self.try_pop_frame(frame)?;
+                            popped = self.try_pop_frame(frame, data)?;
                             found_block = true;
 
                             // If a laced Block inside a BlockGroup has trailing sibling elements
@@ -1689,7 +1733,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
                 Err(err) => {
                     if let Some(err) = err.source() {
                         if err.downcast_ref::<std::io::Error>().is_some() {
-                            return Ok(false);
+                            return Ok(None);
                         }
                     }
                     return Err(err);
@@ -1717,13 +1761,14 @@ impl<R: Read + Seek> MatroskaFile<R> {
                 if self.queued_frames.is_empty() && bg_duration.is_some() {
                     frame.duration = bg_duration;
                 }
-                return Ok(true);
+                return Ok(Some(popped.unwrap_or(0)));
             }
         }
     }
 
-    /// Read a frame that is left inside the block.
-    fn try_pop_frame(&mut self, frame: &mut Frame) -> Result<bool> {
+    /// Read (or skip) a frame that is left inside the block; returns the size
+    /// of its data.
+    fn try_pop_frame(&mut self, frame: &mut Frame, data: FrameData) -> Result<Option<u64>> {
         if let Some(queued_frame) = self.queued_frames.pop_front() {
             frame.timestamp = queued_frame.timestamp;
             frame.track = queued_frame.track;
@@ -1739,18 +1784,33 @@ impl<R: Read + Seek> MatroskaFile<R> {
                     available,
                 });
             }
-            let size: usize = queued_frame.size.try_into()?;
-            frame.data.resize(size, 0_u8);
-            self.file.read_exact(frame.data.as_mut_slice())?;
+            let too_large = self
+                .max_frame_size
+                .filter(|&max| data == FrameData::Read && queued_frame.size > max);
+            if data == FrameData::Skip || too_large.is_some() {
+                frame.data.clear();
+                let skip: i64 = queued_frame.size.try_into()?;
+                self.file.seek(SeekFrom::Current(skip))?;
+            } else {
+                let size: usize = queued_frame.size.try_into()?;
+                frame.data.resize(size, 0_u8);
+                self.file.read_exact(frame.data.as_mut_slice())?;
+            }
             if self.queued_frames.is_empty() {
                 if let Some(bg_end) = self.post_laced_seek.take() {
                     self.file.seek(SeekFrom::Start(bg_end))?;
                 }
             }
+            if let Some(max) = too_large {
+                return Err(DemuxError::FrameTooLarge {
+                    size: queued_frame.size,
+                    max,
+                });
+            }
 
-            Ok(true)
+            Ok(Some(queued_frame.size))
         } else {
-            Ok(false)
+            Ok(None)
         }
     }
 
