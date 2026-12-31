@@ -52,6 +52,18 @@ pub enum DemuxError {
     },
     /// A block declared a size that is inconsistent with its own contents.
     InvalidBlockSize,
+    /// A frame is larger than the limit set with
+    /// [`MatroskaFile::set_max_frame_size`](crate::MatroskaFile::set_max_frame_size).
+    ///
+    /// The frame's data was skipped without being read, so the next call to
+    /// [`MatroskaFile::next_frame`](crate::MatroskaFile::next_frame) continues
+    /// with the following frame.
+    FrameTooLarge {
+        /// The size of the frame.
+        size: u64,
+        /// The limit.
+        max: u64,
+    },
 }
 
 impl std::fmt::Display for DemuxError {
@@ -145,6 +157,12 @@ impl std::fmt::Display for DemuxError {
             }
             DemuxError::InvalidBlockSize => {
                 write!(f, "a block declared a size inconsistent with its contents")
+            }
+            DemuxError::FrameTooLarge { size, max } => {
+                write!(
+                    f,
+                    "a frame of {size} bytes is larger than the limit of {max} bytes"
+                )
             }
         }
     }

@@ -1189,3 +1189,195 @@ pub fn block_group_without_block_yields_no_frame() {
     let frames = read_frames(block_group_file(&[group, empty]));
     assert_eq!(frames, vec![(0, Some(true), vec![0xDD])]);
 }
+
+/// A stream of `head`, then `gap` zero bytes that are never stored, then `tail`.
+struct Sparse {
+    head: Vec<u8>,
+    gap: u64,
+    tail: Vec<u8>,
+    pos: u64,
+}
+
+impl Sparse {
+    fn len(&self) -> u64 {
+        self.head.len() as u64 + self.gap + self.tail.len() as u64
+    }
+}
+
+impl std::io::Read for Sparse {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let head = self.head.len() as u64;
+        let tail_start = head + self.gap;
+        let n = if self.pos < head {
+            let src = &self.head[self.pos as usize..];
+            let n = src.len().min(buf.len());
+            buf[..n].copy_from_slice(&src[..n]);
+            n
+        } else if self.pos < tail_start {
+            let n = (tail_start - self.pos).min(buf.len() as u64) as usize;
+            buf[..n].fill(0);
+            n
+        } else if self.pos < self.len() {
+            let src = &self.tail[(self.pos - tail_start) as usize..];
+            let n = src.len().min(buf.len());
+            buf[..n].copy_from_slice(&src[..n]);
+            n
+        } else {
+            0
+        };
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Sparse {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let target = match pos {
+            std::io::SeekFrom::Start(p) => Some(p),
+            std::io::SeekFrom::End(d) => self.len().checked_add_signed(d),
+            std::io::SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = target.ok_or_else(|| std::io::Error::other("seek before the start"))?;
+        Ok(self.pos)
+    }
+}
+
+/// The size of the huge frame: 6 GiB.
+const HUGE_FRAME: u64 = 6 << 30;
+
+/// A file whose second cluster holds a SimpleBlock of [`HUGE_FRAME`] bytes
+/// (only its header is stored), followed by a SimpleBlock of one byte.
+fn huge_frame_file() -> Sparse {
+    let small = ebml_el(&[0xA3], &[0x81, 0x00, 0x00, 0x80, 0xAA]);
+    let mut head = block_group_file(&[small]);
+    // An unknown-size cluster.
+    head.extend_from_slice(&[
+        0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ]);
+    head.extend(ebml_el(&[0xE7], &[0x10]));
+    // A SimpleBlock with an 8-byte size: the 4-byte block header + the frame.
+    head.push(0xA3);
+    head.push(0x01);
+    head.extend_from_slice(&(4 + HUGE_FRAME).to_be_bytes()[1..]);
+    head.extend_from_slice(&[0x81, 0x00, 0x00, 0x80]);
+    let tail = ebml_el(&[0xA3], &[0x81, 0x00, 0x01, 0x00, 0xBB]);
+    Sparse {
+        head,
+        gap: HUGE_FRAME,
+        tail,
+        pos: 0,
+    }
+}
+
+#[test]
+pub fn max_frame_size_refuses_a_huge_frame_without_reading_it() {
+    let mut mkv = MatroskaFile::open(huge_frame_file()).unwrap();
+    assert_eq!(mkv.max_frame_size(), None);
+    mkv.set_max_frame_size(Some(1 << 20));
+    assert_eq!(mkv.max_frame_size(), Some(1 << 20));
+    let mut frame = Frame::default();
+
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.data, vec![0xAA]);
+
+    match mkv.next_frame(&mut frame) {
+        Err(DemuxError::FrameTooLarge { size, max }) => {
+            assert_eq!(size, HUGE_FRAME);
+            assert_eq!(max, 1 << 20);
+        }
+        other => panic!("expected FrameTooLarge, got {other:?}"),
+    }
+    // The refused frame's header is filled in, its data is not.
+    assert_eq!(frame.track, 1);
+    assert_eq!(frame.timestamp, 0x10);
+    assert!(frame.data.is_empty());
+    assert!(frame.data.capacity() < 1 << 20);
+
+    // Demuxing goes on with the next frame.
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 0x11);
+    assert_eq!(frame.is_keyframe, Some(false));
+    assert_eq!(frame.data, vec![0xBB]);
+    assert!(!mkv.next_frame(&mut frame).unwrap());
+}
+
+#[test]
+pub fn next_frame_header_skips_the_data() {
+    let mut mkv = MatroskaFile::open(huge_frame_file()).unwrap();
+    let mut frame = Frame::default();
+    let mut headers = Vec::new();
+    while let Some(size) = mkv.next_frame_header(&mut frame).unwrap() {
+        assert!(frame.data.is_empty());
+        headers.push((frame.timestamp, frame.is_keyframe, size));
+    }
+    assert_eq!(
+        headers,
+        vec![
+            (0, Some(true), 1),
+            (0x10, Some(true), HUGE_FRAME),
+            (0x11, Some(false), 1),
+        ]
+    );
+}
+
+#[test]
+pub fn next_frame_header_matches_next_frame() {
+    for path in [
+        "tests/data/simple.mkv",
+        "tests/data/hdr.mkv",
+        "tests/data/subtitles.mkv",
+    ] {
+        let mut full = MatroskaFile::open(File::open(path).unwrap()).unwrap();
+        let mut headers = MatroskaFile::open(File::open(path).unwrap()).unwrap();
+        let (mut a, mut b) = (Frame::default(), Frame::default());
+        loop {
+            let read = full.next_frame(&mut a).unwrap();
+            let size = headers.next_frame_header(&mut b).unwrap();
+            assert_eq!(read, size.is_some(), "{path}");
+            if !read {
+                break;
+            }
+            assert_eq!(size, Some(a.data.len() as u64), "{path}");
+            assert!(b.data.is_empty());
+            assert_eq!(
+                (
+                    a.track,
+                    a.timestamp,
+                    a.is_keyframe,
+                    a.is_invisible,
+                    a.duration
+                ),
+                (
+                    b.track,
+                    b.timestamp,
+                    b.is_keyframe,
+                    b.is_invisible,
+                    b.duration
+                ),
+                "{path}"
+            );
+        }
+    }
+}
+
+#[test]
+pub fn laced_frames_over_the_limit_are_skipped_one_by_one() {
+    let group = ebml_el(
+        &[0xA0],
+        &[laced_block(0, 0xA1, 0xA2), ebml_el(&[0xFB], &[0xDF])].concat(),
+    );
+    let simple = ebml_el(&[0xA3], &[0x81, 0x00, 80, 0x80, 0xCC, 0xCD]);
+    let mut mkv = MatroskaFile::open(Cursor::new(block_group_file(&[group, simple]))).unwrap();
+    mkv.set_max_frame_size(Some(1));
+    let mut frame = Frame::default();
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.data, vec![0xA1]);
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.data, vec![0xA2]);
+    assert!(matches!(
+        mkv.next_frame(&mut frame),
+        Err(DemuxError::FrameTooLarge { size: 2, max: 1 })
+    ));
+    assert_eq!(frame.timestamp, 80);
+    assert!(!mkv.next_frame(&mut frame).unwrap());
+}
