@@ -6,6 +6,7 @@ use crate::element_id::ElementId;
 
 /// Errors that can occur when demuxing Matroska files.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DemuxError {
     /// A `std::io::Error`.
     IoError(std::io::Error),
