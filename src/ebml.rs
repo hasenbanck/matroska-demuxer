@@ -430,7 +430,32 @@ pub(crate) fn try_find_date(
 /// Parses the next Element at the current location of the reader and returns it's data.
 pub(crate) fn next_element<R: Read + Seek>(r: &mut R) -> Result<(ElementId, ElementData)> {
     let (element_id, size) = parse_element_header(r, None)?;
+    let element_data = parse_element_data(r, element_id, size)?;
+    Ok((element_id, element_data))
+}
 
+/// Parses the next Element like [`next_element`], but returns the location of a string and skips
+/// its data. This bounds the memory that a walk over the elements of an untrusted file needs.
+pub(crate) fn next_element_skip_string<R: Read + Seek>(
+    r: &mut R,
+) -> Result<(ElementId, ElementData)> {
+    let (element_id, size) = parse_element_header(r, None)?;
+    let element_data = match element_id_to_type(element_id) {
+        ElementType::String => {
+            check_available(r, size)?;
+            let (offset, size) = parse_location(r, size)?;
+            ElementData::Location { offset, size }
+        }
+        _ => parse_element_data(r, element_id, size)?,
+    };
+    Ok((element_id, element_data))
+}
+
+fn parse_element_data<R: Read + Seek>(
+    r: &mut R,
+    element_id: ElementId,
+    size: u64,
+) -> Result<ElementData> {
     let element_data = match element_id_to_type(element_id) {
         ElementType::Master | ElementType::Binary | ElementType::Unknown => {
             let (offset, size) = parse_location(r, size)?;
@@ -458,7 +483,7 @@ pub(crate) fn next_element<R: Read + Seek>(r: &mut R) -> Result<(ElementId, Elem
         }
     };
 
-    Ok((element_id, element_data))
+    Ok(element_data)
 }
 
 /// Parses the next element from the given location inside the reader. Returns the Element ID and the size of the data.
@@ -559,6 +584,18 @@ pub(crate) fn remaining_len<R: Seek>(r: &mut R) -> Result<u64> {
     Ok(end.saturating_sub(pos))
 }
 
+/// Returns an error if the declared size exceeds the rest of the stream.
+fn check_available<R: Seek>(r: &mut R, declared: u64) -> Result<()> {
+    let available = remaining_len(r)?;
+    if declared > available {
+        return Err(DemuxError::ElementSizeExceedsStream {
+            declared,
+            available,
+        });
+    }
+    Ok(())
+}
+
 fn parse_location<R: Read + Seek>(r: &mut R, size: u64) -> Result<(u64, u64)> {
     let offset = r.stream_position()?;
     // We skip the data and set the reader to the next element, if the size is known.
@@ -631,13 +668,7 @@ fn parse_string<R: Read + Seek>(r: &mut R, size: u64) -> Result<String> {
     if size == 0 {
         return Ok(String::from(""));
     }
-    let available = remaining_len(r)?;
-    if size > available {
-        return Err(DemuxError::ElementSizeExceedsStream {
-            declared: size,
-            available,
-        });
-    }
+    check_available(r, size)?;
     let size: usize = size.try_into()?;
     let mut bytes = vec![0u8; size];
     r.read_exact(&mut bytes[0..size])?;
