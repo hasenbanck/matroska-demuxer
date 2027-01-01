@@ -37,7 +37,7 @@ use std::{
 
 use ebml::{
     collect_children, expect_master, find_bool_or, find_custom_type, find_float_or, find_nonzero,
-    find_nonzero_or, find_string, find_unsigned, find_unsigned_or, next_element,
+    find_nonzero_or, find_string, find_unsigned, find_unsigned_or, next_element_skip_string,
     parse_children_at_offset, parse_element_header, remaining_len, try_find_binary,
     try_find_custom_type, try_find_custom_type_or, try_find_date, try_find_float, try_find_nonzero,
     try_find_string, try_find_unsigned, try_parse_child, try_parse_children, ElementData,
@@ -1577,6 +1577,10 @@ impl<R: Read + Seek> MatroskaFile<R> {
     /// (track, timestamp, flags) describe the refused frame and its `data` is
     /// empty. Use this when demuxing untrusted files, where a block can declare
     /// a size of several gigabytes.
+    ///
+    /// The limit applies to frame data. [`MatroskaFile::open`] loads the
+    /// metadata of the file, like the codec private data, the chapters and the
+    /// tags. The size of the stream is the only bound for this metadata.
     pub fn set_max_frame_size(&mut self, max: Option<u64>) {
         self.max_frame_size = max;
     }
@@ -1624,7 +1628,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
         let mut has_reference_block = false;
         let mut bg_duration: Option<u64> = None;
         loop {
-            match next_element(&mut self.file) {
+            match next_element_skip_string(&mut self.file) {
                 Ok((element_id, element_data)) => match element_id {
                     // We enter cluster and block groups.
                     ElementId::Cluster => {
@@ -1687,7 +1691,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
                                         self.file.seek(SeekFrom::Start(block_payload_end))?;
                                         while self.file.stream_position()? < bg_end {
                                             let (sib_id, sib_data) =
-                                                match next_element(&mut self.file) {
+                                                match next_element_skip_string(&mut self.file) {
                                                     Ok(element) => element,
                                                     Err(DemuxError::IoError(_)) => break,
                                                     Err(err) => return Err(err),
@@ -1881,7 +1885,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
         self.file.seek(SeekFrom::Start(cluster_start))?;
 
         loop {
-            match next_element(&mut self.file) {
+            match next_element_skip_string(&mut self.file) {
                 Ok((element_id, element_data)) => match element_id {
                     // We enter clusters.
                     ElementId::Cluster => {
@@ -1941,7 +1945,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
                     current_block_group = None;
                 }
             }
-            match next_element(&mut self.file) {
+            match next_element_skip_string(&mut self.file) {
                 Ok((element_id, element_data)) => match element_id {
                     ElementId::Cluster => {
                         self.enter_data_location(&element_data)?;
@@ -2008,7 +2012,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
     fn get_cluster_offset_and_timestamp(&mut self, cluster_start: u64) -> Result<(u64, u64)> {
         let (offset, _) = expect_master(&mut self.file, ElementId::Cluster, Some(cluster_start))?;
         loop {
-            match next_element(&mut self.file) {
+            match next_element_skip_string(&mut self.file) {
                 Ok((element_id, element_data)) => match element_id {
                     // Check the timestamp and seek to the next cluster if we haven't overshoot yet.
                     ElementId::Timestamp => {
@@ -2061,7 +2065,7 @@ fn parse_seek_head<R: Read + Seek>(
                     if let Ok(seek_entry) = SeekEntry::new(&mut file, &seek_fields) {
                         if seek_entry.id == ElementId::SeekHead {
                             file.seek(SeekFrom::Start(segment_data_offset + seek_entry.offset))?;
-                            let (element_id, element_data) = next_element(file)?;
+                            let (element_id, element_data) = next_element_skip_string(file)?;
 
                             // Check that a SeekHead element has been found as desired
                             if element_id != ElementId::SeekHead {
@@ -2123,7 +2127,7 @@ fn build_seek_head<R: Read + Seek>(
     r.seek(SeekFrom::Start(segment_data_offset))?;
     loop {
         let position = r.stream_position()?;
-        match next_element(r) {
+        match next_element_skip_string(r) {
             Ok((element_id, _)) => {
                 if element_id == ElementId::Info
                     || element_id == ElementId::Tracks
@@ -2162,7 +2166,7 @@ fn find_first_cluster_offset<R: Read + Seek>(
     loop {
         let position = r.stream_position()?;
 
-        match next_element(r) {
+        match next_element_skip_string(r) {
             Ok((element_id, element_data)) => {
                 if let ElementId::Cluster = element_id {
                     if let ElementData::Location { .. } = element_data {

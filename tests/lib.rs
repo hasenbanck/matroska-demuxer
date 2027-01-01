@@ -1190,7 +1190,8 @@ pub fn block_group_without_block_yields_no_frame() {
     assert_eq!(frames, vec![(0, Some(true), vec![0xDD])]);
 }
 
-/// A stream of `head`, then `gap` zero bytes that are never stored, then `tail`.
+/// A stream of `head`, then `gap` bytes that are never stored, then `tail`.
+/// Reading from the gap returns an error.
 struct Sparse {
     head: Vec<u8>,
     gap: u64,
@@ -1214,9 +1215,7 @@ impl std::io::Read for Sparse {
             buf[..n].copy_from_slice(&src[..n]);
             n
         } else if self.pos < tail_start {
-            let n = (tail_start - self.pos).min(buf.len() as u64) as usize;
-            buf[..n].fill(0);
-            n
+            return Err(std::io::Error::other("read from the gap"));
         } else if self.pos < self.len() {
             let src = &self.tail[(self.pos - tail_start) as usize..];
             let n = src.len().min(buf.len());
@@ -1242,12 +1241,19 @@ impl std::io::Seek for Sparse {
     }
 }
 
-/// The size of the huge frame: 6 GiB.
+/// The size of the huge frame or string: 6 GiB.
 const HUGE_FRAME: u64 = 6 << 30;
 
 /// A file whose second cluster holds a SimpleBlock of [`HUGE_FRAME`] bytes
 /// (only its header is stored), followed by a SimpleBlock of one byte.
 fn huge_frame_file() -> Sparse {
+    huge_element_file(&[0xA3], &[0x81, 0x00, 0x00, 0x80])
+}
+
+/// A file whose second cluster holds an element with the given ID, followed by a
+/// SimpleBlock of one byte. The data of the element is `start` and then
+/// [`HUGE_FRAME`] bytes that are not stored.
+fn huge_element_file(id: &[u8], start: &[u8]) -> Sparse {
     let small = ebml_el(&[0xA3], &[0x81, 0x00, 0x00, 0x80, 0xAA]);
     let mut head = block_group_file(&[small]);
     // An unknown-size cluster.
@@ -1255,11 +1261,11 @@ fn huge_frame_file() -> Sparse {
         0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     ]);
     head.extend(ebml_el(&[0xE7], &[0x10]));
-    // A SimpleBlock with an 8-byte size: the 4-byte block header + the frame.
-    head.push(0xA3);
+    // The element has an 8-byte size.
+    head.extend_from_slice(id);
     head.push(0x01);
-    head.extend_from_slice(&(4 + HUGE_FRAME).to_be_bytes()[1..]);
-    head.extend_from_slice(&[0x81, 0x00, 0x00, 0x80]);
+    head.extend_from_slice(&(start.len() as u64 + HUGE_FRAME).to_be_bytes()[1..]);
+    head.extend_from_slice(start);
     let tail = ebml_el(&[0xA3], &[0x81, 0x00, 0x01, 0x00, 0xBB]);
     Sparse {
         head,
@@ -1447,4 +1453,25 @@ pub fn refused_laced_frame_keeps_the_metadata_of_its_block_group() {
     assert_eq!(frame.duration, None);
     assert_eq!(frame.data, vec![0xCC]);
     assert!(!mkv.next_frame(&mut frame).unwrap());
+}
+
+#[test]
+pub fn huge_string_in_a_cluster_is_skipped() {
+    // A MuxingApp element inside the cluster.
+    let file = || huge_element_file(&[0x4D, 0x80], &[]);
+    let mut frame = Frame::default();
+
+    let mut mkv = MatroskaFile::open(file()).unwrap();
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.data, vec![0xAA]);
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 0x11);
+    assert_eq!(frame.data, vec![0xBB]);
+    assert!(!mkv.next_frame(&mut frame).unwrap());
+
+    let mut mkv = MatroskaFile::open(file()).unwrap();
+    mkv.seek(0x11).unwrap();
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 0x11);
+    assert_eq!(frame.data, vec![0xBB]);
 }
