@@ -1590,7 +1590,11 @@ impl<R: Read + Seek> MatroskaFile<R> {
     ///
     /// Returns `false` if the end of the file is reached.
     pub fn next_frame(&mut self, frame: &mut Frame) -> Result<bool> {
-        Ok(self.next_frame_with(frame, FrameData::Read)?.is_some())
+        let size = self.next_frame_with(frame, FrameData::Read)?;
+        match (size, self.max_frame_size) {
+            (Some(size), Some(max)) if size > max => Err(DemuxError::FrameTooLarge { size, max }),
+            _ => Ok(size.is_some()),
+        }
     }
 
     /// Reads the next frame like [`MatroskaFile::next_frame`], but skips its
@@ -1604,6 +1608,9 @@ impl<R: Read + Seek> MatroskaFile<R> {
         self.next_frame_with(frame, FrameData::Skip)
     }
 
+    /// Reads (or skips) the next frame and returns the size of its data. The
+    /// enclosing `BlockGroup` is parsed completely, also for a frame that is
+    /// larger than the limit.
     fn next_frame_with(&mut self, frame: &mut Frame, data: FrameData) -> Result<Option<u64>> {
         if let Some(size) = self.try_pop_frame(frame, data)? {
             return Ok(Some(size));
@@ -1767,7 +1774,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
     }
 
     /// Read (or skip) a frame that is left inside the block; returns the size
-    /// of its data.
+    /// of its data. The data of a frame that is larger than the limit is skipped.
     fn try_pop_frame(&mut self, frame: &mut Frame, data: FrameData) -> Result<Option<u64>> {
         if let Some(queued_frame) = self.queued_frames.pop_front() {
             frame.timestamp = queued_frame.timestamp;
@@ -1786,8 +1793,8 @@ impl<R: Read + Seek> MatroskaFile<R> {
             }
             let too_large = self
                 .max_frame_size
-                .filter(|&max| data == FrameData::Read && queued_frame.size > max);
-            if data == FrameData::Skip || too_large.is_some() {
+                .is_some_and(|max| queued_frame.size > max);
+            if data == FrameData::Skip || too_large {
                 frame.data.clear();
                 let skip: i64 = queued_frame.size.try_into()?;
                 self.file.seek(SeekFrom::Current(skip))?;
@@ -1800,12 +1807,6 @@ impl<R: Read + Seek> MatroskaFile<R> {
                 if let Some(bg_end) = self.post_laced_seek.take() {
                     self.file.seek(SeekFrom::Start(bg_end))?;
                 }
-            }
-            if let Some(max) = too_large {
-                return Err(DemuxError::FrameTooLarge {
-                    size: queued_frame.size,
-                    max,
-                });
             }
 
             Ok(Some(queued_frame.size))
