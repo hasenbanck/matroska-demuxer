@@ -1381,3 +1381,70 @@ pub fn laced_frames_over_the_limit_are_skipped_one_by_one() {
     assert_eq!(frame.timestamp, 80);
     assert!(!mkv.next_frame(&mut frame).unwrap());
 }
+
+#[test]
+pub fn refused_block_group_frame_keeps_its_metadata() {
+    let group = ebml_el(
+        &[0xA0],
+        &[
+            ebml_el(&[0xA1], &[0x81, 0x00, 0x00, 0x00, 0xA1, 0xA2]),
+            ebml_el(&[0xFB], &[0xDF]),
+            ebml_el(&[0x9B], &[40]),
+        ]
+        .concat(),
+    );
+    let simple = ebml_el(&[0xA3], &[0x81, 0x00, 80, 0x80, 0xCC]);
+    let mut mkv = MatroskaFile::open(Cursor::new(block_group_file(&[group, simple]))).unwrap();
+    mkv.set_max_frame_size(Some(1));
+    let mut frame = Frame::default();
+
+    assert!(matches!(
+        mkv.next_frame(&mut frame),
+        Err(DemuxError::FrameTooLarge { size: 2, max: 1 })
+    ));
+    assert_eq!(frame.timestamp, 0);
+    assert_eq!(frame.is_keyframe, Some(false));
+    assert_eq!(frame.duration, Some(40));
+    assert!(frame.data.is_empty());
+
+    // The duration of the group applies to the refused frame only.
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 80);
+    assert_eq!(frame.is_keyframe, Some(true));
+    assert_eq!(frame.duration, None);
+    assert_eq!(frame.data, vec![0xCC]);
+    assert!(!mkv.next_frame(&mut frame).unwrap());
+}
+
+#[test]
+pub fn refused_laced_frame_keeps_the_metadata_of_its_block_group() {
+    // A Xiph laced block that holds a frame of two bytes and a frame of one byte.
+    let block = ebml_el(
+        &[0xA1],
+        &[0x81, 0x00, 0x00, 0x02, 0x01, 0x02, 0xA1, 0xA2, 0xB1],
+    );
+    let group = ebml_el(
+        &[0xA0],
+        &[block, ebml_el(&[0xFB], &[0xDF]), ebml_el(&[0x9B], &[40])].concat(),
+    );
+    let simple = ebml_el(&[0xA3], &[0x81, 0x00, 80, 0x80, 0xCC]);
+    let mut mkv = MatroskaFile::open(Cursor::new(block_group_file(&[group, simple]))).unwrap();
+    mkv.set_max_frame_size(Some(1));
+    let mut frame = Frame::default();
+
+    assert!(matches!(
+        mkv.next_frame(&mut frame),
+        Err(DemuxError::FrameTooLarge { size: 2, max: 1 })
+    ));
+    assert_eq!(frame.is_keyframe, Some(false));
+
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.is_keyframe, Some(false));
+    assert_eq!(frame.data, vec![0xB1]);
+
+    assert!(mkv.next_frame(&mut frame).unwrap());
+    assert_eq!(frame.timestamp, 80);
+    assert_eq!(frame.duration, None);
+    assert_eq!(frame.data, vec![0xCC]);
+    assert!(!mkv.next_frame(&mut frame).unwrap());
+}
