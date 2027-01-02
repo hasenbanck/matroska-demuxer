@@ -32,7 +32,48 @@ pub enum ElementData {
 pub(crate) trait ParsableElement<R: Read + Seek> {
     type Output;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self::Output>;
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self::Output>;
+}
+
+/// The reader that [`MatroskaFile::open_with`](crate::MatroskaFile::open_with) parses the
+/// elements of the file with. It carries the limit for the binary and string elements that
+/// are read into memory.
+pub(crate) struct HeaderReader<R> {
+    inner: R,
+    max_element_size: Option<u64>,
+}
+
+impl<R> HeaderReader<R> {
+    pub(crate) fn new(inner: R, max_element_size: Option<u64>) -> Self {
+        Self {
+            inner,
+            max_element_size,
+        }
+    }
+
+    pub(crate) fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: Read> Read for HeaderReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read_exact(buf)
+    }
+}
+
+impl<R: Seek> Seek for HeaderReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+
+    fn stream_position(&mut self) -> std::io::Result<u64> {
+        self.inner.stream_position()
+    }
 }
 
 /// Tries to parse an element with the given Element ID that returns a master element at the current location of the reader. Leaves the reader at the first byte after the master entry.
@@ -53,7 +94,7 @@ pub(crate) fn expect_master<R: Read + Seek>(
 
 /// Collects the children of a master element.
 pub(crate) fn collect_children<R: Read + Seek>(
-    r: &mut R,
+    r: &mut HeaderReader<R>,
     offset: u64,
     size: u64,
 ) -> Result<Vec<(ElementId, ElementData)>> {
@@ -93,7 +134,7 @@ pub(crate) fn collect_children<R: Read + Seek>(
 
 /// Tries to parses children of the same kind for the given master element.
 pub(crate) fn try_parse_children<R, T>(
-    r: &mut R,
+    r: &mut HeaderReader<R>,
     fields: &[(ElementId, ElementData)],
     parent_id: ElementId,
     child_id: ElementId,
@@ -115,7 +156,7 @@ where
 
 /// Parses children of the same kind for the given master element at the given offset.
 pub(crate) fn parse_children_at_offset<R, T>(
-    r: &mut R,
+    r: &mut HeaderReader<R>,
     offset: u64,
     master_id: ElementId,
     child_id: ElementId,
@@ -130,7 +171,7 @@ where
 }
 
 fn parse_children_inner<R, T>(
-    r: &mut R,
+    r: &mut HeaderReader<R>,
     offset: u64,
     size: u64,
     child_id: ElementId,
@@ -153,7 +194,7 @@ where
 
 /// Expects to find the child with the given Element ID from the given fields and reader.
 pub(crate) fn parse_child<R, T>(
-    r: &mut R,
+    r: &mut HeaderReader<R>,
     fields: &[(ElementId, ElementData)],
     element_id: ElementId,
 ) -> Result<T::Output>
@@ -168,7 +209,7 @@ where
 
 /// Tries to parse the child with the given Element ID from the given fields and reader.
 pub(crate) fn try_parse_child<R, T>(
-    r: &mut R,
+    r: &mut HeaderReader<R>,
     fields: &[(ElementId, ElementData)],
     element_id: ElementId,
 ) -> Result<Option<T::Output>>
@@ -383,14 +424,16 @@ pub(crate) fn try_find_string(
     }
 }
 
-/// Tries to find an element with the Element ID for binary inside a list of children.
+/// Tries to find an element with the Element ID for binary inside a list of children and reads
+/// its data.
 pub(crate) fn try_find_binary<R: Read + Seek>(
-    r: &mut R,
+    r: &mut HeaderReader<R>,
     fields: &[(ElementId, ElementData)],
     element_id: ElementId,
 ) -> Result<Option<Vec<u8>>> {
     if let Some((_, data)) = fields.iter().find(|(id, _)| *id == element_id) {
         if let ElementData::Location { offset, size } = data {
+            check_element_size(*size, r.max_element_size)?;
             r.seek(SeekFrom::Start(*offset))?;
             let available = remaining_len(r)?;
             if *size > available {
@@ -428,9 +471,12 @@ pub(crate) fn try_find_date(
 }
 
 /// Parses the next Element at the current location of the reader and returns it's data.
-pub(crate) fn next_element<R: Read + Seek>(r: &mut R) -> Result<(ElementId, ElementData)> {
+pub(crate) fn next_element<R: Read + Seek>(
+    r: &mut HeaderReader<R>,
+) -> Result<(ElementId, ElementData)> {
     let (element_id, size) = parse_element_header(r, None)?;
-    let element_data = parse_element_data(r, element_id, size)?;
+    let max_string_size = r.max_element_size;
+    let element_data = parse_element_data(r, element_id, size, max_string_size)?;
     Ok((element_id, element_data))
 }
 
@@ -446,15 +492,18 @@ pub(crate) fn next_element_skip_string<R: Read + Seek>(
             let (offset, size) = parse_location(r, size)?;
             ElementData::Location { offset, size }
         }
-        _ => parse_element_data(r, element_id, size)?,
+        // Strings are handled above, so there is nothing to limit.
+        _ => parse_element_data(r, element_id, size, None)?,
     };
     Ok((element_id, element_data))
 }
 
+/// Parses the data of an element. Strings larger than `max_string_size` are refused.
 fn parse_element_data<R: Read + Seek>(
     r: &mut R,
     element_id: ElementId,
     size: u64,
+    max_string_size: Option<u64>,
 ) -> Result<ElementData> {
     let element_data = match element_id_to_type(element_id) {
         ElementType::Master | ElementType::Binary | ElementType::Unknown => {
@@ -478,7 +527,7 @@ fn parse_element_data<R: Read + Seek>(
             ElementData::Date(value)
         }
         ElementType::String => {
-            let value = parse_string(r, size)?;
+            let value = parse_string(r, size, max_string_size)?;
             ElementData::String(value)
         }
     };
@@ -596,6 +645,14 @@ fn check_available<R: Seek>(r: &mut R, declared: u64) -> Result<()> {
     Ok(())
 }
 
+/// Returns an error if an element that is read into memory is larger than the limit.
+fn check_element_size(size: u64, max: Option<u64>) -> Result<()> {
+    match max {
+        Some(max) if size > max => Err(DemuxError::ElementTooLarge { size, max }),
+        _ => Ok(()),
+    }
+}
+
 fn parse_location<R: Read + Seek>(r: &mut R, size: u64) -> Result<(u64, u64)> {
     let offset = r.stream_position()?;
     // We skip the data and set the reader to the next element, if the size is known.
@@ -664,10 +721,11 @@ fn parse_date<R: Read>(r: &mut R, size: u64) -> Result<i64> {
     Ok(i64::from_be_bytes(bytes) >> shift)
 }
 
-fn parse_string<R: Read + Seek>(r: &mut R, size: u64) -> Result<String> {
+fn parse_string<R: Read + Seek>(r: &mut R, size: u64, max: Option<u64>) -> Result<String> {
     if size == 0 {
         return Ok(String::from(""));
     }
+    check_element_size(size, max)?;
     check_available(r, size)?;
     let size: usize = size.try_into()?;
     let mut bytes = vec![0u8; size];
@@ -686,7 +744,7 @@ mod tests {
     #[test]
     fn test_parse_master_element() -> Result<()> {
         let data: Vec<u8> = vec![0x1A, 0x45, 0xDF, 0xA3, 0xA2];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::Ebml);
         assert_eq!(
@@ -703,7 +761,7 @@ mod tests {
     #[test]
     fn test_parse_unsigned() -> Result<()> {
         let data: Vec<u8> = vec![0x42, 0x86, 0x81, 0x01];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::EbmlVersion);
         assert_eq!(element_data, ElementData::Unsigned(1));
@@ -714,7 +772,7 @@ mod tests {
     #[test]
     fn test_parse_signed() -> Result<()> {
         let data: Vec<u8> = vec![0xFB, 0x82, 0xFF, 0xFB];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::ReferenceBlock);
         assert_eq!(element_data, ElementData::Signed(-5));
@@ -725,7 +783,7 @@ mod tests {
     #[test]
     fn test_parse_date() -> Result<()> {
         let data: Vec<u8> = vec![0x44, 0x61, 0x84, 0xFF, 0xB3, 0xB4, 0xC0];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::DateUtc);
         assert_eq!(element_data, ElementData::Date(-5_000_000));
@@ -736,7 +794,7 @@ mod tests {
     #[test]
     fn test_parse_float_32() -> Result<()> {
         let data: Vec<u8> = vec![0x44, 0x89, 0x84, 0x43, 0x1C, 0x20, 0x07];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::Duration);
         if let ElementData::Float(x) = element_data {
@@ -753,7 +811,7 @@ mod tests {
         let data: Vec<u8> = vec![
             0x44, 0x89, 0x88, 0x40, 0xA9, 0xE0, 0x43, 0x30, 0xBC, 0x60, 0x6E,
         ];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::Duration);
         if let ElementData::Float(x) = element_data {
@@ -770,7 +828,7 @@ mod tests {
         let data: Vec<u8> = vec![
             0x42, 0x82, 0x88, 0x6D, 0x61, 0x74, 0x72, 0x6F, 0x73, 0x6B, 0x61,
         ];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::DocType);
         assert_eq!(element_data, ElementData::String("matroska".to_owned()));
@@ -784,7 +842,7 @@ mod tests {
             0x4D, 0x80, 0x95, 0xE3, 0x82, 0x82, 0xE3, 0x81, 0x90, 0xE3, 0x82, 0x82, 0xE3, 0x81,
             0x90, 0xE3, 0x81, 0x8A, 0xE3, 0x81, 0x8B, 0xE3, 0x82, 0x86,
         ];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::MuxingApp);
         assert_eq!(
@@ -801,7 +859,7 @@ mod tests {
             0x63, 0xA2, 0x95, 0xE3, 0x82, 0x82, 0xE3, 0x81, 0x90, 0xE3, 0x82, 0x82, 0xE3, 0x81,
             0x90, 0xE3, 0x81, 0x8A, 0xE3, 0x81, 0x8B, 0xE3, 0x82, 0x86,
         ];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::CodecPrivate);
         assert_eq!(
@@ -818,7 +876,7 @@ mod tests {
     #[test]
     fn test_parse_default_unsigned() -> Result<()> {
         let data: Vec<u8> = vec![0x42, 0x86, 0x80];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::EbmlVersion);
         assert_eq!(element_data, ElementData::Unsigned(0));
@@ -829,7 +887,7 @@ mod tests {
     #[test]
     fn test_parse_default_signed() -> Result<()> {
         let data: Vec<u8> = vec![0xFB, 0x80];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::ReferenceBlock);
         assert_eq!(element_data, ElementData::Signed(0));
@@ -840,7 +898,7 @@ mod tests {
     #[test]
     fn test_parse_default_date() -> Result<()> {
         let data: Vec<u8> = vec![0x44, 0x61, 0x80];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::DateUtc);
         assert_eq!(element_data, ElementData::Date(0));
@@ -851,7 +909,7 @@ mod tests {
     #[test]
     fn test_parse_default_float() -> Result<()> {
         let data: Vec<u8> = vec![0x44, 0x89, 0x80];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::Duration);
         if let ElementData::Float(x) = element_data {
@@ -866,7 +924,7 @@ mod tests {
     #[test]
     fn test_parse_default_ascii_string() -> Result<()> {
         let data: Vec<u8> = vec![0x42, 0x82, 0x80];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::DocType);
         assert_eq!(element_data, ElementData::String("".to_owned()));
@@ -877,7 +935,7 @@ mod tests {
     #[test]
     fn test_parse_default_utf8_string() -> Result<()> {
         let data: Vec<u8> = vec![0x4D, 0x80, 0x80];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (element_id, element_data) = next_element(&mut cursor)?;
         assert_eq!(element_id, ElementId::MuxingApp);
         assert_eq!(element_data, ElementData::String("".to_owned()));
@@ -888,14 +946,14 @@ mod tests {
     #[test]
     fn reject_oversized_string() {
         let mut cursor = Cursor::new(vec![0u8; 4]);
-        let result = parse_string(&mut cursor, 0x00FF_FFFF_FFFF_FFFE);
+        let result = parse_string(&mut cursor, 0x00FF_FFFF_FFFF_FFFE, None);
         assert!(result.is_err());
     }
 
     #[test]
     fn collect_children_of_unknown_size_master_element() -> Result<()> {
         let data: Vec<u8> = vec![0x1A, 0x45, 0xDF, 0xA3, 0xFF, 0x42, 0x86, 0x81, 0x01];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let (offset, size) = expect_master(&mut cursor, ElementId::Ebml, None)?;
         assert_eq!(size, u64::MAX);
 
@@ -910,14 +968,14 @@ mod tests {
 
     #[test]
     fn reject_master_element_exceeding_stream() {
-        let mut cursor = Cursor::new(vec![0u8; 4]);
+        let mut cursor = HeaderReader::new(Cursor::new(vec![0u8; 4]), None);
         let result = collect_children(&mut cursor, 0, 0x00FF_FFFF_FFFF_FFFE);
         assert!(result.is_err());
     }
 
     #[test]
     fn reject_oversized_binary() {
-        let mut cursor = Cursor::new(vec![0u8; 8]);
+        let mut cursor = HeaderReader::new(Cursor::new(vec![0u8; 8]), None);
         let fields = vec![(
             ElementId::CodecPrivate,
             ElementData::Location {

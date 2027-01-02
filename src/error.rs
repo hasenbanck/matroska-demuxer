@@ -65,6 +65,16 @@ pub enum DemuxError {
         /// The limit.
         max: u64,
     },
+    /// A binary or string element is larger than the limit set with
+    /// [`OpenOptions::max_element_size`](crate::OpenOptions::max_element_size).
+    ///
+    /// The element was refused before any memory was allocated for it.
+    ElementTooLarge {
+        /// The size of the element.
+        size: u64,
+        /// The limit.
+        max: u64,
+    },
 }
 
 impl std::fmt::Display for DemuxError {
@@ -163,6 +173,12 @@ impl std::fmt::Display for DemuxError {
                 write!(
                     f,
                     "a frame of {size} bytes is larger than the limit of {max} bytes"
+                )
+            }
+            DemuxError::ElementTooLarge { size, max } => {
+                write!(
+                    f,
+                    "an element of {size} bytes is larger than the limit of {max} bytes"
                 )
             }
         }
