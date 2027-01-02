@@ -2,7 +2,7 @@ use std::{fs::File, io::Cursor, num::NonZeroU64};
 
 use matroska_demuxer::{
     ContentCompAlgo, ContentEncodingValue, DemuxError, ElementId, Frame, MatrixCoefficients,
-    MatroskaFile, Primaries, TrackEntry, TrackType, TransferCharacteristics,
+    MatroskaFile, OpenOptions, Primaries, TrackEntry, TrackType, TransferCharacteristics,
 };
 
 #[test]
@@ -998,7 +998,8 @@ fn ebml_el(id: &[u8], body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn block_group_file(cluster_children: &[Vec<u8>]) -> Vec<u8> {
+/// The EBML header, the start of an unknown-size Segment and its Info.
+fn file_start() -> Vec<u8> {
     let ebml_hdr = ebml_el(
         &[0x1A, 0x45, 0xDF, 0xA3],
         &[
@@ -1017,25 +1018,33 @@ fn block_group_file(cluster_children: &[Vec<u8>]) -> Vec<u8> {
         ]
         .concat(),
     );
-    let track_entry = ebml_el(
-        &[0xAE],
-        &[
-            ebml_el(&[0xD7], &[1]),
-            ebml_el(&[0x73, 0xC5], &[1]),
-            ebml_el(&[0x83], &[1]),
-            ebml_el(&[0x86], b"V_VP9"),
-        ]
-        .concat(),
-    );
+    let mut stream = ebml_hdr;
+    stream.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]); // unknown-size Segment
+    stream.extend(info);
+    stream
+}
+
+/// The fields of a VP9 video track with the number 1.
+fn video_track_fields() -> Vec<u8> {
+    [
+        ebml_el(&[0xD7], &[1]),
+        ebml_el(&[0x73, 0xC5], &[1]),
+        ebml_el(&[0x83], &[1]),
+        ebml_el(&[0x86], b"V_VP9"),
+    ]
+    .concat()
+}
+
+fn block_group_file(cluster_children: &[Vec<u8>]) -> Vec<u8> {
+    let track_entry = ebml_el(&[0xAE], &video_track_fields());
     let tracks = ebml_el(&[0x16, 0x54, 0xAE, 0x6B], &track_entry);
 
     let mut cluster_body = ebml_el(&[0xE7], &[0]);
     cluster_body.extend(cluster_children.concat());
     let cluster = ebml_el(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
 
-    let mut stream = ebml_hdr;
-    stream.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]); // unknown-size Segment
-    stream.extend([info, tracks, cluster].concat());
+    let mut stream = file_start();
+    stream.extend([tracks, cluster].concat());
     stream
 }
 
@@ -1474,4 +1483,145 @@ pub fn huge_string_in_a_cluster_is_skipped() {
     assert!(mkv.next_frame(&mut frame).unwrap());
     assert_eq!(frame.timestamp, 0x11);
     assert_eq!(frame.data, vec![0xBB]);
+}
+
+/// The header of an element with an 8-byte size, so that it can declare any size.
+fn ebml_el_header(id: &[u8], size: u64) -> Vec<u8> {
+    let mut out = id.to_vec();
+    out.push(0x01);
+    out.extend_from_slice(&size.to_be_bytes()[1..]);
+    out
+}
+
+/// A file with a video track that also holds an element with the given ID,
+/// followed by a cluster with a SimpleBlock of one byte. The data of the
+/// element is `start` and then `gap` bytes that are not stored.
+fn track_element_file(id: &[u8], start: &[u8], gap: u64) -> Sparse {
+    let mut fields = video_track_fields();
+    fields.extend(ebml_el_header(id, start.len() as u64 + gap));
+    fields.extend_from_slice(start);
+    let entry_size = fields.len() as u64 + gap;
+    let mut track_entry = ebml_el_header(&[0xAE], entry_size);
+    track_entry.extend(fields);
+    let tracks_size = track_entry.len() as u64 + gap;
+
+    let mut head = file_start();
+    head.extend(ebml_el_header(&[0x16, 0x54, 0xAE, 0x6B], tracks_size));
+    head.extend(track_entry);
+    let cluster_body = [
+        ebml_el(&[0xE7], &[0]),
+        ebml_el(&[0xA3], &[0x81, 0x00, 0x00, 0x80, 0xAA]),
+    ]
+    .concat();
+    Sparse {
+        head,
+        gap,
+        tail: ebml_el(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body),
+        pos: 0,
+    }
+}
+
+fn open_with_max_element_size(
+    file: Sparse,
+    max: Option<u64>,
+) -> Result<MatroskaFile<Sparse>, DemuxError> {
+    let mut options = OpenOptions::default();
+    options.max_element_size = max;
+    MatroskaFile::open_with(file, options)
+}
+
+#[test]
+pub fn max_element_size_refuses_huge_codec_private_without_reading_it() {
+    // The Sparse stream fails when the gap is read, so the data is never read.
+    let file = track_element_file(&[0x63, 0xA2], &[], HUGE_FRAME);
+    match open_with_max_element_size(file, Some(16 << 20)) {
+        Err(DemuxError::ElementTooLarge { size, max }) => {
+            assert_eq!(size, HUGE_FRAME);
+            assert_eq!(max, 16 << 20);
+        }
+        other => panic!("expected ElementTooLarge, got {:?}", other.err()),
+    }
+}
+
+#[test]
+pub fn max_element_size_refuses_huge_string_without_reading_it() {
+    // A track Name.
+    let file = track_element_file(&[0x53, 0x6E], &[], HUGE_FRAME);
+    match open_with_max_element_size(file, Some(16 << 20)) {
+        Err(DemuxError::ElementTooLarge { size, max }) => {
+            assert_eq!(size, HUGE_FRAME);
+            assert_eq!(max, 16 << 20);
+        }
+        other => panic!("expected ElementTooLarge, got {:?}", other.err()),
+    }
+}
+
+#[test]
+pub fn elements_up_to_max_element_size_are_read() {
+    let codec_private: Vec<u8> = (0..200).map(|i| i as u8).collect();
+    let name = "n".repeat(200);
+    let codec_private_file = || track_element_file(&[0x63, 0xA2], &codec_private, 0);
+    let name_file = || track_element_file(&[0x53, 0x6E], name.as_bytes(), 0);
+
+    for max in [None, Some(200)] {
+        let mut mkv = open_with_max_element_size(codec_private_file(), max).unwrap();
+        assert_eq!(mkv.tracks()[0].codec_private(), Some(&codec_private[..]));
+        let mut frame = Frame::default();
+        assert!(mkv.next_frame(&mut frame).unwrap());
+        assert_eq!(frame.data, vec![0xAA]);
+
+        let mkv = open_with_max_element_size(name_file(), max).unwrap();
+        assert_eq!(mkv.tracks()[0].name(), Some(name.as_str()));
+    }
+
+    assert!(matches!(
+        open_with_max_element_size(codec_private_file(), Some(199)),
+        Err(DemuxError::ElementTooLarge {
+            size: 200,
+            max: 199
+        })
+    ));
+    assert!(matches!(
+        open_with_max_element_size(name_file(), Some(199)),
+        Err(DemuxError::ElementTooLarge {
+            size: 200,
+            max: 199
+        })
+    ));
+}
+
+#[test]
+pub fn open_uses_no_element_size_limit() {
+    let codec_private = vec![0xCC; 200];
+    let mkv = MatroskaFile::open(track_element_file(&[0x63, 0xA2], &codec_private, 0)).unwrap();
+    assert_eq!(mkv.tracks()[0].codec_private(), Some(&codec_private[..]));
+    assert_eq!(OpenOptions::default().max_element_size, None);
+}
+
+#[test]
+pub fn max_element_size_accepts_the_test_files() {
+    for path in [
+        "tests/data/simple.mkv",
+        "tests/data/hdr.mkv",
+        "tests/data/subtitles.mkv",
+        "tests/data/subtitles_pgs.mkv",
+        "tests/data/subtitles_vobsub.mkv",
+        "tests/data/multi_seekhead.mkv",
+    ] {
+        let mut options = OpenOptions::default();
+        options.max_element_size = Some(64 << 10);
+        let limited = MatroskaFile::open_with(File::open(path).unwrap(), options).unwrap();
+        let unlimited = MatroskaFile::open(File::open(path).unwrap()).unwrap();
+        assert_eq!(
+            format!(
+                "{:?}",
+                (limited.tracks(), limited.chapters(), limited.tags())
+            ),
+            format!(
+                "{:?}",
+                (unlimited.tracks(), unlimited.chapters(), unlimited.tags())
+            ),
+            "{path}"
+        );
+    }
 }

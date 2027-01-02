@@ -41,7 +41,7 @@ use ebml::{
     parse_children_at_offset, parse_element_header, remaining_len, try_find_binary,
     try_find_custom_type, try_find_custom_type_or, try_find_date, try_find_float, try_find_nonzero,
     try_find_string, try_find_unsigned, try_parse_child, try_parse_children, ElementData,
-    ParsableElement,
+    HeaderReader, ParsableElement,
 };
 pub use element_id::ElementId;
 pub use enums::*;
@@ -113,7 +113,7 @@ pub struct EbmlHeader {
 impl<R: Read + Seek> ParsableElement<R> for EbmlHeader {
     type Output = Self;
 
-    fn new(_r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(_r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let version = try_find_unsigned(fields, ElementId::EbmlVersion)?;
         let read_version = try_find_unsigned(fields, ElementId::EbmlReadVersion)?;
         let max_id_length = find_unsigned_or(fields, ElementId::EbmlMaxIdLength, 4)?;
@@ -216,7 +216,7 @@ pub struct Info {
 impl<R: Read + Seek> ParsableElement<R> for Info {
     type Output = Self;
 
-    fn new(_r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(_r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let timestamp_scale = find_nonzero_or(fields, ElementId::TimestampScale, 1000000)?;
         let duration = try_find_float(fields, ElementId::Duration)?;
         let date_utc = try_find_date(fields, ElementId::DateUtc)?;
@@ -304,7 +304,7 @@ pub struct TrackEntry {
 impl<R: Read + Seek> ParsableElement<R> for TrackEntry {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let track_number = find_nonzero(fields, ElementId::TrackNumber)?;
         let track_uid = find_nonzero(fields, ElementId::TrackUid)?;
         let track_type = find_custom_type(fields, ElementId::TrackType)?;
@@ -510,7 +510,7 @@ pub struct Audio {
 impl<R: Read + Seek> ParsableElement<R> for Audio {
     type Output = Self;
 
-    fn new(_r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(_r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let sampling_frequency = find_float_or(fields, ElementId::SamplingFrequency, 8000.0)?;
         let output_sampling_frequency = try_find_float(fields, ElementId::OutputSamplingFrequency)?;
         let channels = find_nonzero_or(fields, ElementId::Channels, 1)?;
@@ -579,7 +579,7 @@ pub struct Video {
 impl<R: Read + Seek> ParsableElement<R> for Video {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let flag_interlaced =
             try_find_custom_type_or(fields, ElementId::FlagInterlaced, FlagInterlaced::Unknown)?;
         let stereo_mode = try_find_custom_type(fields, ElementId::StereoMode)?;
@@ -713,7 +713,7 @@ pub struct Colour {
 impl<R: Read + Seek> ParsableElement<R> for Colour {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let matrix_coefficients = try_find_custom_type(fields, ElementId::MatrixCoefficients)?;
         let bits_per_channel = try_find_unsigned(fields, ElementId::BitsPerChannel)?;
         let chroma_subsampling_horz = try_find_unsigned(fields, ElementId::ChromaSubsamplingHorz)?;
@@ -842,7 +842,7 @@ pub struct MasteringMetadata {
 impl<R: Read + Seek> ParsableElement<R> for MasteringMetadata {
     type Output = Self;
 
-    fn new(_r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(_r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let primary_r_chromaticity_x = try_find_float(fields, ElementId::PrimaryRChromaticityX)?;
         let primary_r_chromaticity_y = try_find_float(fields, ElementId::PrimaryRChromaticityX)?;
         let primary_g_chromaticity_x = try_find_float(fields, ElementId::PrimaryGChromaticityX)?;
@@ -945,7 +945,7 @@ pub struct ContentEncoding {
 impl<R: Read + Seek> ParsableElement<R> for ContentEncoding {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let order = find_unsigned_or(fields, ElementId::ContentEncodingOrder, 0)?;
         let scope = find_unsigned_or(fields, ElementId::ContentEncodingScope, 1)?;
 
@@ -1011,7 +1011,7 @@ pub struct ContentCompression {
 impl<R: Read + Seek> ParsableElement<R> for ContentCompression {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let algo =
             try_find_custom_type_or(fields, ElementId::ContentCompAlgo, ContentCompAlgo::Zlib)?;
         let comp_settings = try_find_binary(r, fields, ElementId::ContentCompSettings)?;
@@ -1044,7 +1044,7 @@ pub struct ContentEncryption {
 impl<R: Read + Seek> ParsableElement<R> for ContentEncryption {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let algo = try_find_custom_type_or(
             fields,
             ElementId::ContentEncAlgo,
@@ -1091,7 +1091,7 @@ pub struct ContentEncAesSettings {
 impl<R: Read + Seek> ParsableElement<R> for ContentEncAesSettings {
     type Output = Self;
 
-    fn new(_r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(_r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let aes_settings_cipher_mode =
             try_find_custom_type(fields, ElementId::AesSettingsCipherMode)?;
 
@@ -1117,7 +1117,7 @@ pub struct EditionEntry {
 impl<R: Read + Seek> ParsableElement<R> for EditionEntry {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let chapter_atoms =
             find_children_in_fields::<_, ChapterAtom>(r, fields, ElementId::ChapterAtom)?;
 
@@ -1145,7 +1145,7 @@ pub struct ChapterAtom {
 impl<R: Read + Seek> ParsableElement<R> for ChapterAtom {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let uid = find_nonzero(fields, ElementId::ChapterUid)?;
         let string_uid = try_find_string(fields, ElementId::ChapterStringUid)?;
         let time_start = find_unsigned(fields, ElementId::ChapterTimeStart)?;
@@ -1203,7 +1203,7 @@ pub struct ChapterDisplay {
 impl<R: Read + Seek> ParsableElement<R> for ChapterDisplay {
     type Output = Self;
 
-    fn new(_r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(_r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let string = find_string(fields, ElementId::ChapString)?;
         let language = try_find_string(fields, ElementId::ChapLanguage)?;
         let language_ietf = try_find_string(fields, ElementId::ChapLanguageIetf)?;
@@ -1251,7 +1251,7 @@ pub struct Tag {
 impl<R: Read + Seek> ParsableElement<R> for Tag {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let targets = try_parse_child::<_, Targets>(r, fields, ElementId::Targets)?;
         let simple_tags = find_children_in_fields::<_, SimpleTag>(r, fields, ElementId::SimpleTag)?;
 
@@ -1286,7 +1286,7 @@ pub struct Targets {
 impl<R: Read + Seek> ParsableElement<R> for Targets {
     type Output = Self;
 
-    fn new(_r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(_r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let target_type_value = try_find_unsigned(fields, ElementId::TargetTypeValue)?;
         let target_type = try_find_string(fields, ElementId::TargetType)?;
         let tag_track_uid = try_find_unsigned(fields, ElementId::TagTrackUid)?;
@@ -1325,7 +1325,7 @@ pub struct SimpleTag {
 impl<R: Read + Seek> ParsableElement<R> for SimpleTag {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let name = find_string(fields, ElementId::TagName)?;
         let language = try_find_string(fields, ElementId::TagLanguage)?;
         let default = try_find_bool(fields, ElementId::TagDefault)?;
@@ -1379,7 +1379,7 @@ struct SeekEntry {
 impl<R: Read + Seek> ParsableElement<R> for SeekEntry {
     type Output = Self;
 
-    fn new(_r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(_r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let id: u32 = find_unsigned(fields, ElementId::SeekId)?.try_into()?;
         let id = id_to_element_id(id);
         let offset = find_unsigned(fields, ElementId::SeekPosition)?;
@@ -1398,7 +1398,7 @@ struct CuePoint {
 impl<R: Read + Seek> ParsableElement<R> for CuePoint {
     type Output = Self;
 
-    fn new(r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let time = find_unsigned(fields, ElementId::CueTime)?;
         let track_position =
             parse_child::<_, CueTrackPositions>(r, fields, ElementId::CueTrackPositions)?;
@@ -1423,7 +1423,7 @@ struct CueTrackPositions {
 impl<R: Read + Seek> ParsableElement<R> for CueTrackPositions {
     type Output = Self;
 
-    fn new(_r: &mut R, fields: &[(ElementId, ElementData)]) -> Result<Self> {
+    fn new(_r: &mut HeaderReader<R>, fields: &[(ElementId, ElementData)]) -> Result<Self> {
         let track = find_unsigned(fields, ElementId::CueTrack)?;
         let cluster_position = find_unsigned(fields, ElementId::CueClusterPosition)?;
         let relative_position = try_find_unsigned(fields, ElementId::CueRelativePosition)?;
@@ -1438,6 +1438,31 @@ impl<R: Read + Seek> ParsableElement<R> for CueTrackPositions {
             _block_number: block_number,
         })
     }
+}
+
+/// Options for [`MatroskaFile::open_with`].
+///
+/// ```
+/// use matroska_demuxer::OpenOptions;
+///
+/// let mut options = OpenOptions::default();
+/// options.max_element_size = Some(16 << 20);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OpenOptions {
+    /// The largest binary or string element, in bytes, that
+    /// [`MatroskaFile::open_with`] reads into memory, like the codec private
+    /// data, a track name or a tag. `None` (the default) means no limit
+    /// besides the size of the stream.
+    ///
+    /// A larger element makes `open_with` fail with
+    /// [`DemuxError::ElementTooLarge`] before any memory is allocated for it.
+    /// Use this when opening untrusted files, where such an element can declare
+    /// a size of several gigabytes. Elements that are only located or
+    /// skipped, and the frame data (see [`MatroskaFile::set_max_frame_size`]),
+    /// are not affected.
+    pub max_element_size: Option<u64>,
 }
 
 /// Demuxer for Matroska files.
@@ -1471,7 +1496,20 @@ enum FrameData {
 
 impl<R: Read + Seek> MatroskaFile<R> {
     /// Opens a Matroska file.
-    pub fn open(mut file: R) -> Result<Self> {
+    ///
+    /// This is [`MatroskaFile::open_with`] with the default [`OpenOptions`].
+    pub fn open(file: R) -> Result<Self> {
+        Self::open_with(file, OpenOptions::default())
+    }
+
+    /// Opens a Matroska file with the given options.
+    ///
+    /// This reads the metadata of the file, like the tracks, the chapters and
+    /// the tags, into memory. Use [`OpenOptions::max_element_size`] to bound
+    /// it when opening untrusted files.
+    pub fn open_with(file: R, options: OpenOptions) -> Result<Self> {
+        let mut file = HeaderReader::new(file, options.max_element_size);
+
         let ebml_header = parse_ebml_header(&mut file)?;
 
         let (segment_data_offset, _) = expect_master(&mut file, ElementId::Segment, None)?;
@@ -1527,7 +1565,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
         seek_to_first_cluster(&mut file, &seek_head)?;
 
         Ok(Self {
-            file,
+            file: file.into_inner(),
             ebml_header,
             seek_head,
             info,
@@ -1580,7 +1618,8 @@ impl<R: Read + Seek> MatroskaFile<R> {
     ///
     /// The limit applies to frame data. [`MatroskaFile::open`] loads the
     /// metadata of the file, like the codec private data, the chapters and the
-    /// tags. The size of the stream is the only bound for this metadata.
+    /// tags. Use [`OpenOptions::max_element_size`] to limit the elements of
+    /// this metadata.
     pub fn set_max_frame_size(&mut self, max: Option<u64>) {
         self.max_frame_size = max;
     }
@@ -2039,7 +2078,7 @@ impl<R: Read + Seek> MatroskaFile<R> {
 }
 
 /// Parses and verifies the EBML header.
-fn parse_ebml_header<R: Read + Seek>(r: &mut R) -> Result<EbmlHeader> {
+fn parse_ebml_header<R: Read + Seek>(r: &mut HeaderReader<R>) -> Result<EbmlHeader> {
     let (master_offset, master_size) = expect_master(r, ElementId::Ebml, None)?;
     let master_children = collect_children(r, master_offset, master_size)?;
     let header = EbmlHeader::new(r, &master_children)?;
@@ -2048,21 +2087,20 @@ fn parse_ebml_header<R: Read + Seek>(r: &mut R) -> Result<EbmlHeader> {
 
 /// Parses the seek head if present.
 fn parse_seek_head<R: Read + Seek>(
-    mut file: &mut R,
+    file: &mut HeaderReader<R>,
     segment_data_offset: u64,
     mut optional_seek_head: Option<(u64, u64)>,
 ) -> Result<HashMap<ElementId, u64>> {
     let mut seek_head = HashMap::new();
 
     while let Some((seek_head_data_offset, seek_head_data_size)) = optional_seek_head.take() {
-        let seek_head_entries =
-            collect_children(&mut file, seek_head_data_offset, seek_head_data_size)?;
+        let seek_head_entries = collect_children(file, seek_head_data_offset, seek_head_data_size)?;
 
         for (entry_id, entry_data) in &seek_head_entries {
             if let ElementId::Seek = entry_id {
                 if let ElementData::Location { offset, size } = entry_data {
-                    let seek_fields = collect_children(&mut file, *offset, *size)?;
-                    if let Ok(seek_entry) = SeekEntry::new(&mut file, &seek_fields) {
+                    let seek_fields = collect_children(file, *offset, *size)?;
+                    if let Ok(seek_entry) = SeekEntry::new(file, &seek_fields) {
                         if seek_entry.id == ElementId::SeekHead {
                             file.seek(SeekFrom::Start(segment_data_offset + seek_entry.offset))?;
                             let (element_id, element_data) = next_element_skip_string(file)?;
@@ -2195,7 +2233,7 @@ fn find_first_cluster_offset<R: Read + Seek>(
 }
 
 fn parse_segment_info<R: Read + Seek>(
-    r: &mut R,
+    r: &mut HeaderReader<R>,
     seek_head: &HashMap<ElementId, u64>,
 ) -> Result<Info> {
     if let Some(offset) = seek_head.get(&ElementId::Info) {
@@ -2209,7 +2247,7 @@ fn parse_segment_info<R: Read + Seek>(
 }
 
 fn try_parse_top_element_collection<R, T>(
-    r: &mut R,
+    r: &mut HeaderReader<R>,
     seek_head: &HashMap<ElementId, u64>,
     master_id: ElementId,
     child_id: ElementId,
@@ -2228,7 +2266,7 @@ where
 }
 
 fn find_children_in_fields<R, T>(
-    r: &mut R,
+    r: &mut HeaderReader<R>,
     fields: &[(ElementId, ElementData)],
     child_id: ElementId,
 ) -> Result<Vec<T::Output>>
@@ -2276,7 +2314,7 @@ mod tests {
             0xF2, 0x81, 0x04, 0x42, 0xF3, 0x81, 0x08, 0x42, 0x82, 0x88, 0x6D, 0x61, 0x74, 0x72,
             0x6F, 0x73, 0x6B, 0x61, 0x42, 0x87, 0x81, 0x04, 0x42, 0x85, 0x81, 0x02,
         ];
-        let mut cursor = Cursor::new(data);
+        let mut cursor = HeaderReader::new(Cursor::new(data), None);
         let ebml_header = parse_ebml_header(&mut cursor)?;
         assert_eq!(ebml_header.version, Some(1));
         assert_eq!(ebml_header.read_version, Some(1));
